@@ -21,13 +21,13 @@ package device_manager
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"google.golang.org/grpc"
@@ -40,8 +40,9 @@ import (
 )
 
 const (
-	vfioDevicePath = "/dev/vfio/"
-	vfioMount      = "/dev/vfio/vfio"
+	vfioDevicePath          = "/dev/vfio/"
+	vfioMount               = "/dev/vfio/vfio"
+	pciHealthRescanInterval = 5 * time.Second
 )
 
 var (
@@ -60,54 +61,57 @@ type PCIDevice struct {
 type PCIDevicePlugin struct {
 	*DevicePluginBase
 	iommuToPCIMap map[string]string
+	pciDevices    []*PCIDevice
+	seedHealth    sync.Once
+	healthReady   chan struct{}
+	groupHealth   map[string]*pciGroupHealth
 }
 
-func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) (err error) {
+func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) error {
 	logger := log.DefaultLogger()
-	dpi.stop = stop
-	dpi.done = make(chan struct{})
-	dpi.deregistered = make(chan struct{})
+	// Keep health snapshots and channels separate across registrations.
+	registration := NewPCIDevicePlugin(dpi.pciDevices, dpi.resourceName)
+	registration.deviceRoot, registration.devicePath, registration.socketPath = dpi.deviceRoot, dpi.devicePath, dpi.socketPath
+	registration.stop = stop
+	defer dpi.setInitialized(false)
 
-	err = dpi.cleanup()
-	if err != nil {
+	if err := registration.cleanup(); err != nil {
 		return err
 	}
 
-	sock, err := net.Listen("unix", dpi.socketPath)
+	sock, err := net.Listen("unix", registration.socketPath)
 	if err != nil {
 		return fmt.Errorf("error creating GRPC server socket: %v", err)
 	}
 
-	dpi.server = grpc.NewServer([]grpc.ServerOption{}...)
-	defer dpi.stopDevicePlugin()
+	registration.server = grpc.NewServer([]grpc.ServerOption{}...)
+	defer registration.stopDevicePlugin()
 
-	pluginapi.RegisterDevicePluginServer(dpi.server, dpi)
+	pluginapi.RegisterDevicePluginServer(registration.server, registration)
 
 	errChan := make(chan error, 2)
 
 	go func() {
-		errChan <- dpi.server.Serve(sock)
+		errChan <- registration.server.Serve(sock)
 	}()
 
-	err = waitForGRPCServer(dpi.socketPath, connectionTimeout)
-	if err != nil {
+	if err := waitForGRPCServer(registration.socketPath, connectionTimeout); err != nil {
 		return fmt.Errorf("error starting the GRPC server: %v", err)
 	}
 
-	err = dpi.register()
-	if err != nil {
+	if err := registration.register(); err != nil {
 		return fmt.Errorf("error registering with device plugin manager: %v", err)
 	}
 
 	go func() {
-		errChan <- dpi.healthCheck()
+		rescan := time.NewTicker(pciHealthRescanInterval)
+		defer rescan.Stop()
+		errChan <- registration.healthCheck(rescan.C)
 	}()
 
 	dpi.setInitialized(true)
 	logger.Infof("%s device plugin started", dpi.resourceName)
-	err = <-errChan
-
-	return err
+	return <-errChan
 }
 
 func NewPCIDevicePlugin(pciDevices []*PCIDevice, resourceName string) *PCIDevicePlugin {
@@ -130,6 +134,8 @@ func NewPCIDevicePlugin(pciDevices []*PCIDevice, resourceName string) *PCIDevice
 			deregistered: make(chan struct{}),
 		},
 		iommuToPCIMap: iommuToPCIMap,
+		pciDevices:    pciDevices,
+		healthReady:   make(chan struct{}),
 	}
 	return dpi
 }
@@ -182,82 +188,131 @@ func (dpi *PCIDevicePlugin) Allocate(_ context.Context, r *pluginapi.AllocateReq
 	return resp, nil
 }
 
-func (dpi *PCIDevicePlugin) healthCheck() error {
+type pciGroupHealth struct {
+	device *PCIDevice
+	health string
+}
+
+func (dpi *PCIDevicePlugin) initialPCIHealth() map[string]*pciGroupHealth {
+	groups := make(map[string]*pciGroupHealth, len(dpi.pciDevices))
+	for _, device := range dpi.pciDevices {
+		// Match the last function selected for each group by constructDPIdevices.
+		groups[device.iommuGroup] = &pciGroupHealth{device: device}
+	}
+	for _, group := range groups {
+		group.health = dpi.pciDeviceHealth(group.device)
+	}
+	for _, dev := range dpi.devs {
+		dev.Health = groups[dev.ID].health
+	}
+	return groups
+}
+
+func (dpi *PCIDevicePlugin) ListAndWatch(request *pluginapi.Empty, stream pluginapi.DevicePlugin_ListAndWatchServer) error {
+	dpi.seedHealth.Do(func() {
+		dpi.groupHealth = dpi.initialPCIHealth()
+		close(dpi.healthReady)
+	})
+	return dpi.DevicePluginBase.ListAndWatch(request, stream)
+}
+
+func (dpi *PCIDevicePlugin) healthCheck(rescan <-chan time.Time) error {
 	logger := log.DefaultLogger()
-	monitoredDevices := make(map[string]string)
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		return fmt.Errorf("failed to creating a fsnotify watcher: %v", err)
+		return fmt.Errorf("failed to create PCI device watcher: %w", err)
 	}
 	defer watcher.Close()
 
-	// This way we don't have to mount /dev from the node
+	// A directory watch survives deletion and recreation of a VFIO group file.
 	devicePath := filepath.Join(dpi.deviceRoot, dpi.devicePath)
-
-	// Start watching the files before we check for their existence to avoid races
-	dirName := filepath.Dir(devicePath)
-	err = watcher.Add(dirName)
-	if err != nil {
-		return fmt.Errorf("failed to add the device root path to the watcher: %v", err)
+	if err := watcher.Add(devicePath); err != nil {
+		return fmt.Errorf("failed to watch VFIO device directory: %w", err)
+	}
+	if err := watcher.Add(filepath.Dir(dpi.socketPath)); err != nil {
+		return fmt.Errorf("failed to watch device-plugin socket directory: %w", err)
+	}
+	if _, err := os.Stat(dpi.socketPath); err != nil {
+		return fmt.Errorf("failed to stat device-plugin socket: %w", err)
 	}
 
-	_, err = os.Stat(devicePath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("could not stat the device: %v", err)
+	updateHealth := func(group *pciGroupHealth) {
+		health := dpi.pciDeviceHealth(group.device)
+		if health == group.health {
+			return
+		}
+		group.health = health
+		select {
+		case dpi.health <- deviceHealth{DevId: group.device.iommuGroup, Health: health}:
+			logger.Infof("VFIO group %s for %s is %s", group.device.iommuGroup, dpi.resourceName, health)
+		case <-dpi.stop:
+		case <-dpi.done:
 		}
 	}
-
-	// probe all devices
-	for _, dev := range dpi.devs {
-		vfioDevice := filepath.Join(devicePath, dev.ID)
-		err = watcher.Add(vfioDevice)
-		if err != nil {
-			return fmt.Errorf("failed to add the device %s to the watcher: %v", vfioDevice, err)
-		}
-		monitoredDevices[vfioDevice] = dev.ID
-	}
-
-	dirName = filepath.Dir(dpi.socketPath)
-	err = watcher.Add(dirName)
-
-	if err != nil {
-		return fmt.Errorf("failed to add the device-plugin kubelet path to the watcher: %v", err)
-	}
-	_, err = os.Stat(dpi.socketPath)
-	if err != nil {
-		return fmt.Errorf("failed to stat the device-plugin socket: %v", err)
-	}
-
+	var groups map[string]*pciGroupHealth
+	ready := dpi.healthReady
 	for {
 		select {
 		case <-dpi.stop:
 			return nil
-		case err := <-watcher.Errors:
-			logger.Reason(err).Errorf("error watching devices and device plugin directory")
-		case event := <-watcher.Events:
-			logger.V(4).Infof("health Event: %v", event)
-			if monDevId, exist := monitoredDevices[event.Name]; exist {
-				// Health in this case is if the device path actually exists
-				if event.Op == fsnotify.Create {
-					logger.Infof("monitored device %s appeared", dpi.resourceName)
-					dpi.health <- deviceHealth{
-						DevId:  monDevId,
-						Health: pluginapi.Healthy,
-					}
-				} else if (event.Op == fsnotify.Remove) || (event.Op == fsnotify.Rename) {
-					logger.Infof("monitored device %s disappeared", dpi.resourceName)
-					dpi.health <- deviceHealth{
-						DevId:  monDevId,
-						Health: pluginapi.Unhealthy,
-					}
-				}
-			} else if event.Name == dpi.socketPath && event.Op == fsnotify.Remove {
-				logger.Infof("device socket file for device %s was removed, kubelet probably restarted.", dpi.resourceName)
+		case <-dpi.done:
+			return nil
+		case <-ready:
+			ready = nil
+			groups = dpi.groupHealth
+			for _, group := range groups {
+				updateHealth(group)
+			}
+		case <-rescan:
+			for _, group := range groups {
+				updateHealth(group)
+			}
+		case err, open := <-watcher.Errors:
+			if !open {
 				return nil
+			}
+			logger.Reason(err).Errorf("Error watching PCI devices and device plugin directory")
+		case event, open := <-watcher.Events:
+			if !open {
+				return nil
+			}
+			if event.Has(fsnotify.Remove|fsnotify.Rename) && (event.Name == dpi.socketPath || event.Name == devicePath) {
+				return nil
+			}
+			if filepath.Dir(event.Name) == devicePath && event.Has(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) {
+				if group := groups[filepath.Base(event.Name)]; group != nil {
+					updateHealth(group)
+				}
 			}
 		}
 	}
+}
+
+// Linux can reuse an IOMMU group number while kubelet still associates it
+// with the original PCI function.
+func (dpi *PCIDevicePlugin) pciDeviceHealth(device *PCIDevice) string {
+	info, err := os.Stat(filepath.Join(dpi.deviceRoot, dpi.devicePath, device.iommuGroup))
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return pluginapi.Unhealthy
+	}
+	sysfs := filepath.Join(dpi.deviceRoot, pciBasePath)
+	probe := &DeviceUtilsHandler{}
+	id, err := probe.GetDevicePCIID(sysfs, device.pciAddress)
+	if err != nil || id != device.pciID {
+		return pluginapi.Unhealthy
+	}
+	driver, err := os.Readlink(filepath.Join(sysfs, device.pciAddress, "driver"))
+	if err != nil || filepath.Base(driver) != device.driver {
+		return pluginapi.Unhealthy
+	}
+	if device.driver == "nvidia" && (probe.IsPhysicalFunction(sysfs, device.pciAddress) || !probe.HasVGPUProfile(sysfs, device.pciAddress)) {
+		return pluginapi.Unhealthy
+	}
+	group, err := probe.GetDeviceIOMMUGroup(sysfs, device.pciAddress)
+	if err != nil || group != device.iommuGroup {
+		return pluginapi.Unhealthy
+	}
+	return pluginapi.Healthy
 }
 
 func discoverPermittedHostPCIDevices(supportedPCIDeviceMap map[string]string) map[string][]*PCIDevice {
