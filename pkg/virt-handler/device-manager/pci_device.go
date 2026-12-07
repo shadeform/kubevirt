@@ -68,59 +68,50 @@ type PCIDevicePlugin struct {
 }
 
 func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) error {
-	// Keep health snapshots and channels separate across registrations.
-	run := NewPCIDevicePlugin(dpi.pciDevices, dpi.resourceName)
-	run.deviceRoot, run.devicePath, run.socketPath = dpi.deviceRoot, dpi.devicePath, dpi.socketPath
-	defer dpi.setInitialized(false)
-	return run.start(stop, func() { dpi.setInitialized(true) })
-}
-
-func (dpi *PCIDevicePlugin) start(stop <-chan struct{}, ready func()) (err error) {
 	logger := log.DefaultLogger()
-	dpi.stop = stop
+	// Keep health snapshots and channels separate across registrations.
+	registration := NewPCIDevicePlugin(dpi.pciDevices, dpi.resourceName)
+	registration.deviceRoot, registration.devicePath, registration.socketPath = dpi.deviceRoot, dpi.devicePath, dpi.socketPath
+	registration.stop = stop
+	defer dpi.setInitialized(false)
 
-	err = dpi.cleanup()
-	if err != nil {
+	if err := registration.cleanup(); err != nil {
 		return err
 	}
 
-	sock, err := net.Listen("unix", dpi.socketPath)
+	sock, err := net.Listen("unix", registration.socketPath)
 	if err != nil {
 		return fmt.Errorf("error creating GRPC server socket: %v", err)
 	}
 
-	dpi.server = grpc.NewServer([]grpc.ServerOption{}...)
-	defer dpi.stopDevicePlugin()
+	registration.server = grpc.NewServer([]grpc.ServerOption{}...)
+	defer registration.stopDevicePlugin()
 
-	pluginapi.RegisterDevicePluginServer(dpi.server, dpi)
+	pluginapi.RegisterDevicePluginServer(registration.server, registration)
 
 	errChan := make(chan error, 2)
 
 	go func() {
-		errChan <- dpi.server.Serve(sock)
+		errChan <- registration.server.Serve(sock)
 	}()
 
-	err = waitForGRPCServer(dpi.socketPath, connectionTimeout)
-	if err != nil {
+	if err := waitForGRPCServer(registration.socketPath, connectionTimeout); err != nil {
 		return fmt.Errorf("error starting the GRPC server: %v", err)
 	}
 
-	err = dpi.register()
-	if err != nil {
+	if err := registration.register(); err != nil {
 		return fmt.Errorf("error registering with device plugin manager: %v", err)
 	}
 
 	go func() {
 		rescan := time.NewTicker(pciHealthRescanInterval)
 		defer rescan.Stop()
-		errChan <- dpi.healthCheck(rescan.C)
+		errChan <- registration.healthCheck(rescan.C)
 	}()
 
-	ready()
+	dpi.setInitialized(true)
 	logger.Infof("%s device plugin started", dpi.resourceName)
-	err = <-errChan
-
-	return err
+	return <-errChan
 }
 
 func NewPCIDevicePlugin(pciDevices []*PCIDevice, resourceName string) *PCIDevicePlugin {
@@ -269,13 +260,10 @@ func (dpi *PCIDevicePlugin) healthCheck(rescan <-chan time.Time) error {
 		case <-ready:
 			ready = nil
 			groups = dpi.groupHealth
-			// Cover changes between adding the watch and opening the stream.
 			for _, group := range groups {
 				updateHealth(group)
 			}
 		case <-rescan:
-			// Binding can change without a file event when another function
-			// keeps the group open.
 			for _, group := range groups {
 				updateHealth(group)
 			}
@@ -300,8 +288,8 @@ func (dpi *PCIDevicePlugin) healthCheck(rescan <-chan time.Time) error {
 	}
 }
 
-// A VFIO group number can be reused. Confirm the file still belongs to the
-// discovered PCI function before restoring the existing kubelet device ID.
+// Linux can reuse an IOMMU group number while kubelet still associates it
+// with the original PCI function.
 func (dpi *PCIDevicePlugin) pciDeviceHealth(device *PCIDevice) string {
 	info, err := os.Stat(filepath.Join(dpi.deviceRoot, dpi.devicePath, device.iommuGroup))
 	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
