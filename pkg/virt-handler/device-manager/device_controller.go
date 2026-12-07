@@ -38,7 +38,6 @@ import (
 	"kubevirt.io/client-go/log"
 
 	"kubevirt.io/kubevirt/pkg/storage/reservation"
-	"kubevirt.io/kubevirt/pkg/util"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	"kubevirt.io/kubevirt/pkg/virt-handler/selinux"
 )
@@ -266,25 +265,10 @@ func (c *DeviceController) updatePermittedHostDevicePlugins() []Device {
 				supportedPCIDeviceMap[strings.ToLower(pciDev.PCIVendorSelector)] = pciDev.ResourceName
 			}
 		}
-		discoveredPCIDevices := discoverPermittedHostPCIDevices(supportedPCIDeviceMap)
-		permittedIDs := make(map[string]map[string]struct{})
-		for id, resource := range supportedPCIDeviceMap {
-			if permittedIDs[resource] == nil {
-				permittedIDs[resource] = make(map[string]struct{})
-			}
-			permittedIDs[resource][id] = struct{}{}
-		}
-		for resource, ids := range permittedIDs {
-			pciDevices, found := discoveredPCIDevices[resource]
-			// Restore the plugin for a known resource even if all functions
-			// disappeared before virt-handler restarted.
-			if !found && !checkpointHasPermittedPCIDevices(pciDeviceIdentityFile(resource), util.HostRootMount, ids) {
-				continue
-			}
-			log.Log.V(4).Infof("Discovered PCIs %d devices on the node for the resource: %s", len(pciDevices), resource)
-			plugin := NewPCIDevicePlugin(pciDevices, resource)
-			plugin.permittedIDs = ids
-			permittedDevices = append(permittedDevices, plugin)
+		for pciResourceName, pciDevices := range discoverPermittedHostPCIDevices(supportedPCIDeviceMap) {
+			log.Log.V(4).Infof("Discovered PCIs %d devices on the node for the resource: %s", len(pciDevices), pciResourceName)
+			// add a device plugin only for new devices
+			permittedDevices = append(permittedDevices, NewPCIDevicePlugin(pciDevices, pciResourceName))
 		}
 	}
 	if len(hostDevs.MediatedDevices) != 0 {

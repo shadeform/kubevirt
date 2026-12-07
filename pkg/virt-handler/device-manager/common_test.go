@@ -32,25 +32,27 @@ import (
 )
 
 var _ = Describe("PCI device plugin VFIO cdev allocation", func() {
-	var pciSysfs string
-	var dpi *devicemanager.PCIDevicePlugin
-	var pciAddr, iommuGroup string
+	var tmpDir string
 	var vfioDevicesDir string
 
 	BeforeEach(func() {
-		dpi, pciAddr, iommuGroup, pciSysfs = devicemanager.NewPCIDevicePluginForTest(GinkgoT())
-		vfioDevicesDir = filepath.Join(GinkgoT().TempDir(), "dev-vfio-devices")
+		tmpDir = GinkgoT().TempDir()
+		vfioDevicesDir = filepath.Join(tmpDir, "dev-vfio-devices")
 		Expect(os.MkdirAll(vfioDevicesDir, 0755)).To(Succeed())
-		DeferCleanup(devicemanager.SetPCIBasePath(pciSysfs))
+		DeferCleanup(devicemanager.SetPCIBasePath(tmpDir))
 		DeferCleanup(devicemanager.SetVFIODevicesRoot(vfioDevicesDir))
 	})
 
 	It("should include VFIO cdev device specs in Allocate response", func() {
-		vfioDevDir := filepath.Join(pciSysfs, pciAddr, "vfio-dev")
+		pciAddr := "0000:08:00.0"
+		iommuGroup := "42"
+		vfioDevDir := filepath.Join(tmpDir, pciAddr, "vfio-dev")
 		Expect(os.MkdirAll(vfioDevDir, 0755)).To(Succeed())
 		Expect(os.WriteFile(filepath.Join(vfioDevDir, "vfio0"), []byte{}, 0644)).To(Succeed())
 		// Create the actual device file in the mocked /dev/vfio/devices directory
 		Expect(os.WriteFile(filepath.Join(vfioDevicesDir, "vfio0"), []byte{}, 0644)).To(Succeed())
+
+		dpi := devicemanager.NewPCIDevicePluginForTest(map[string]string{iommuGroup: pciAddr})
 
 		resp, err := dpi.Allocate(context.Background(), &pluginapi.AllocateRequest{
 			ContainerRequests: []*pluginapi.ContainerAllocateRequest{
@@ -71,6 +73,10 @@ var _ = Describe("PCI device plugin VFIO cdev allocation", func() {
 	})
 
 	It("should not fail when no VFIO cdev devices exist", func() {
+		iommuGroup := "42"
+		pciAddr := "0000:08:00.0"
+		dpi := devicemanager.NewPCIDevicePluginForTest(map[string]string{iommuGroup: pciAddr})
+
 		resp, err := dpi.Allocate(context.Background(), &pluginapi.AllocateRequest{
 			ContainerRequests: []*pluginapi.ContainerAllocateRequest{
 				{DevicesIDs: []string{iommuGroup}},
@@ -91,11 +97,15 @@ var _ = Describe("PCI device plugin VFIO cdev allocation", func() {
 		// This simulates kernels without CONFIG_VFIO_DEVICE_CDEV where the
 		// vfio-dev directory exists in sysfs but the actual character devices
 		// in /dev/vfio/devices/ don't exist
-		vfioDevDir := filepath.Join(pciSysfs, pciAddr, "vfio-dev")
+		pciAddr := "0000:08:00.0"
+		iommuGroup := "42"
+		vfioDevDir := filepath.Join(tmpDir, pciAddr, "vfio-dev")
 		Expect(os.MkdirAll(vfioDevDir, 0755)).To(Succeed())
 		Expect(os.WriteFile(filepath.Join(vfioDevDir, "vfio0"), []byte{}, 0644)).To(Succeed())
 
 		// Note: we don't create /dev/vfio/devices/vfio0, simulating the missing device
+
+		dpi := devicemanager.NewPCIDevicePluginForTest(map[string]string{iommuGroup: pciAddr})
 
 		resp, err := dpi.Allocate(context.Background(), &pluginapi.AllocateRequest{
 			ContainerRequests: []*pluginapi.ContainerAllocateRequest{

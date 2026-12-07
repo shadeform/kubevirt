@@ -19,11 +19,13 @@
 
 package device_manager
 
-import "path/filepath"
-
-func NewPCIDevicePluginForTest(t pciFixtureTest) (*PCIDevicePlugin, string, string, string) {
-	plugin := newRecoveryPlugin(t)
-	return plugin, recoveryPCIAddress, "17", filepath.Join(plugin.deviceRoot, pciDevicePath)
+func NewPCIDevicePluginForTest(iommuToPCIMap map[string]string) *PCIDevicePlugin {
+	return &PCIDevicePlugin{
+		DevicePluginBase: &DevicePluginBase{
+			resourceName: "test-resource",
+		},
+		iommuToPCIMap: iommuToPCIMap,
+	}
 }
 
 func SetPCIBasePath(p string) func() {
