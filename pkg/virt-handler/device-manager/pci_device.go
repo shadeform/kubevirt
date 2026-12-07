@@ -28,9 +28,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/log"
@@ -40,12 +43,14 @@ import (
 )
 
 const (
-	vfioDevicePath = "/dev/vfio/"
-	vfioMount      = "/dev/vfio/vfio"
+	vfioDevicePath          = "/dev/vfio/"
+	vfioMount               = "/dev/vfio/vfio"
+	pciDevicePath           = "/sys/bus/pci/devices"
+	pciHealthRescanInterval = 5 * time.Second
 )
 
 var (
-	pciBasePath     = "/sys/bus/pci/devices"
+	pciBasePath     = pciDevicePath
 	vfioDevicesRoot = "/dev/vfio/devices"
 )
 
@@ -59,15 +64,30 @@ type PCIDevice struct {
 
 type PCIDevicePlugin struct {
 	*DevicePluginBase
-	iommuToPCIMap map[string]string
+	discovered   []*PCIDevice
+	permittedIDs map[string]struct{}
+	identityFile string
+	identities   map[string]pciDeviceIdentity
 }
 
-func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) (err error) {
+func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) error {
+	// Registration can restart when kubelet replaces the plugin socket. Keep
+	// the registration's gRPC server and channels isolated from previous runs.
+	run := NewPCIDevicePlugin(dpi.discovered, dpi.resourceName)
+	run.deviceRoot, run.devicePath, run.socketPath = dpi.deviceRoot, dpi.devicePath, dpi.socketPath
+	run.identityFile = dpi.identityFile
+	run.permittedIDs = dpi.permittedIDs
+	defer dpi.setInitialized(false)
+	return run.start(stop, func() { dpi.setInitialized(true) })
+}
+
+func (dpi *PCIDevicePlugin) start(stop <-chan struct{}, ready func()) (err error) {
 	logger := log.DefaultLogger()
 	dpi.stop = stop
-	dpi.done = make(chan struct{})
-	dpi.deregistered = make(chan struct{})
 
+	if err := dpi.initializeDevices(); err != nil {
+		return err
+	}
 	err = dpi.cleanup()
 	if err != nil {
 		return err
@@ -103,7 +123,7 @@ func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) (err error) {
 		errChan <- dpi.healthCheck()
 	}()
 
-	dpi.setInitialized(true)
+	ready()
 	logger.Infof("%s device plugin started", dpi.resourceName)
 	err = <-errChan
 
@@ -111,15 +131,9 @@ func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) (err error) {
 }
 
 func NewPCIDevicePlugin(pciDevices []*PCIDevice, resourceName string) *PCIDevicePlugin {
-	serverSock := SocketPath(strings.Replace(resourceName, "/", "-", -1))
-	iommuToPCIMap := make(map[string]string)
-
-	devs := constructDPIdevices(pciDevices, iommuToPCIMap)
-
-	dpi := &PCIDevicePlugin{
+	serverSock := SocketPath(strings.ReplaceAll(resourceName, "/", "-"))
+	return &PCIDevicePlugin{
 		DevicePluginBase: &DevicePluginBase{
-			devs:         devs,
-			initialized:  false,
 			lock:         &sync.Mutex{},
 			socketPath:   serverSock,
 			devicePath:   vfioDevicePath,
@@ -129,133 +143,124 @@ func NewPCIDevicePlugin(pciDevices []*PCIDevice, resourceName string) *PCIDevice
 			done:         make(chan struct{}),
 			deregistered: make(chan struct{}),
 		},
-		iommuToPCIMap: iommuToPCIMap,
+		discovered:   pciDevices,
+		identityFile: pciDeviceIdentityFile(resourceName),
 	}
-	return dpi
-}
-
-func constructDPIdevices(pciDevices []*PCIDevice, iommuToPCIMap map[string]string) (devs []*pluginapi.Device) {
-	for _, pciDevice := range pciDevices {
-		iommuToPCIMap[pciDevice.iommuGroup] = pciDevice.pciAddress
-		dpiDev := &pluginapi.Device{
-			ID:     pciDevice.iommuGroup,
-			Health: pluginapi.Healthy,
-		}
-		if pciDevice.numaNode >= 0 {
-			numaInfo := &pluginapi.NUMANode{
-				ID: int64(pciDevice.numaNode),
-			}
-			dpiDev.Topology = &pluginapi.TopologyInfo{
-				Nodes: []*pluginapi.NUMANode{numaInfo},
-			}
-		}
-		devs = append(devs, dpiDev)
-	}
-	return
 }
 
 func (dpi *PCIDevicePlugin) Allocate(_ context.Context, r *pluginapi.AllocateRequest) (*pluginapi.AllocateResponse, error) {
 	resourceNameEnvVar := util.ResourceNameToEnvVar(v1.PCIResourcePrefix, dpi.resourceName)
-	allocatedDevices := []string{}
-	resp := new(pluginapi.AllocateResponse)
-	containerResponse := new(pluginapi.ContainerAllocateResponse)
+	response := &pluginapi.AllocateResponse{}
 
 	for _, request := range r.ContainerRequests {
-		deviceSpecs := make([]*pluginapi.DeviceSpec, 0)
-		for _, devID := range request.DevicesIDs {
-			// translate device's iommu group to its pci address
-			devPCIAddress, exist := dpi.iommuToPCIMap[devID]
-			if !exist {
-				continue
+		container := &pluginapi.ContainerAllocateResponse{}
+		addresses := make([]string, 0, len(request.DevicesIDs))
+		for _, id := range request.DevicesIDs {
+			identity, known := dpi.identities[id]
+			if !known {
+				return nil, status.Errorf(codes.InvalidArgument, "unknown PCI device ID %q for %s", id, dpi.resourceName)
 			}
-			allocatedDevices = append(allocatedDevices, devPCIAddress)
-			deviceSpecs = append(deviceSpecs, formatVFIODeviceSpecs(devID)...)
-			deviceSpecs = append(deviceSpecs, formatVFIOCdevDeviceSpecs(devPCIAddress)...)
+			observation, err := dpi.verifiedPCIObservation(identity)
+			if err != nil {
+				return nil, status.Errorf(codes.Unavailable, "PCI device %s is unavailable: %v", identity.Address, err)
+			}
+			addresses = append(addresses, identity.Address)
+			container.Devices = append(container.Devices, formatVFIODeviceSpecs(observation.group)...)
+			container.Devices = append(container.Devices, formatVFIOCdevDeviceSpecs(identity.Address)...)
 		}
-		containerResponse.Devices = deviceSpecs
-		envVar := make(map[string]string)
-		envVar[resourceNameEnvVar] = strings.Join(allocatedDevices, ",")
-
-		containerResponse.Envs = envVar
-		resp.ContainerResponses = append(resp.ContainerResponses, containerResponse)
+		container.Envs = map[string]string{resourceNameEnvVar: strings.Join(addresses, ",")}
+		response.ContainerResponses = append(response.ContainerResponses, container)
 	}
-	return resp, nil
+	return response, nil
 }
 
 func (dpi *PCIDevicePlugin) healthCheck() error {
 	logger := log.DefaultLogger()
-	monitoredDevices := make(map[string]string)
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		return fmt.Errorf("failed to creating a fsnotify watcher: %v", err)
+		return fmt.Errorf("create PCI device watcher: %w", err)
 	}
 	defer watcher.Close()
 
-	// This way we don't have to mount /dev from the node
-	devicePath := filepath.Join(dpi.deviceRoot, dpi.devicePath)
-
-	// Start watching the files before we check for their existence to avoid races
-	dirName := filepath.Dir(devicePath)
-	err = watcher.Add(dirName)
-	if err != nil {
-		return fmt.Errorf("failed to add the device root path to the watcher: %v", err)
+	// The directory watch survives replacement of a group's device file.
+	vfioDir := filepath.Join(dpi.deviceRoot, dpi.devicePath)
+	vfioParent := filepath.Dir(vfioDir)
+	if err := watcher.Add(vfioParent); err != nil {
+		return fmt.Errorf("watch VFIO parent directory: %w", err)
+	}
+	if err := watcher.Add(filepath.Dir(dpi.socketPath)); err != nil {
+		return fmt.Errorf("watch device-plugin socket directory: %w", err)
+	}
+	if _, err := os.Stat(dpi.socketPath); err != nil {
+		return fmt.Errorf("stat device-plugin socket: %w", err)
 	}
 
-	_, err = os.Stat(devicePath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("could not stat the device: %v", err)
+	healthy := make(map[string]pciDeviceObservation, len(dpi.identities))
+	done := dpi.done
+	refresh := func() bool {
+		// Re-arm if the VFIO directory itself was removed and replaced.
+		if err := watcher.Add(vfioDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Reason(err).Errorf("failed to watch VFIO directory")
 		}
-	}
-
-	// probe all devices
-	for _, dev := range dpi.devs {
-		vfioDevice := filepath.Join(devicePath, dev.ID)
-		err = watcher.Add(vfioDevice)
-		if err != nil {
-			return fmt.Errorf("failed to add the device %s to the watcher: %v", vfioDevice, err)
+		for id, identity := range dpi.identities {
+			previous, previouslyHealthy := healthy[id]
+			observation, err := dpi.observePCIIdentity(identity)
+			if err == nil && (!previouslyHealthy || observation.group != previous.group || !os.SameFile(observation.file, previous.file)) {
+				observation, err = dpi.verifiedPCIObservation(identity)
+			}
+			health := pluginapi.Unhealthy
+			if err == nil {
+				if previouslyHealthy && previous.group != observation.group {
+					logger.Infof("PCI device %s moved from IOMMU group %s to %s", identity.Address, previous.group, observation.group)
+				}
+				healthy[id] = observation
+				health = pluginapi.Healthy
+			} else {
+				delete(healthy, id)
+			}
+			if (err == nil) == previouslyHealthy {
+				continue
+			}
+			select {
+			case dpi.health <- deviceHealth{DevId: id, Health: health}:
+				logger.Infof("PCI device %s (%s) is %s", identity.Address, dpi.resourceName, health)
+			case <-dpi.stop:
+				return false
+			case <-done:
+				return false
+			}
 		}
-		monitoredDevices[vfioDevice] = dev.ID
+		return true
 	}
 
-	dirName = filepath.Dir(dpi.socketPath)
-	err = watcher.Add(dirName)
-
-	if err != nil {
-		return fmt.Errorf("failed to add the device-plugin kubelet path to the watcher: %v", err)
+	ticker := time.NewTicker(pciHealthRescanInterval)
+	defer ticker.Stop()
+	if !refresh() {
+		return nil
 	}
-	_, err = os.Stat(dpi.socketPath)
-	if err != nil {
-		return fmt.Errorf("failed to stat the device-plugin socket: %v", err)
-	}
-
 	for {
 		select {
 		case <-dpi.stop:
 			return nil
-		case err := <-watcher.Errors:
-			logger.Reason(err).Errorf("error watching devices and device plugin directory")
-		case event := <-watcher.Events:
-			logger.V(4).Infof("health Event: %v", event)
-			if monDevId, exist := monitoredDevices[event.Name]; exist {
-				// Health in this case is if the device path actually exists
-				if event.Op == fsnotify.Create {
-					logger.Infof("monitored device %s appeared", dpi.resourceName)
-					dpi.health <- deviceHealth{
-						DevId:  monDevId,
-						Health: pluginapi.Healthy,
-					}
-				} else if (event.Op == fsnotify.Remove) || (event.Op == fsnotify.Rename) {
-					logger.Infof("monitored device %s disappeared", dpi.resourceName)
-					dpi.health <- deviceHealth{
-						DevId:  monDevId,
-						Health: pluginapi.Unhealthy,
-					}
-				}
-			} else if event.Name == dpi.socketPath && event.Op == fsnotify.Remove {
-				logger.Infof("device socket file for device %s was removed, kubelet probably restarted.", dpi.resourceName)
+		case <-done:
+			return nil
+		case err, open := <-watcher.Errors:
+			if !open {
 				return nil
 			}
+			logger.Reason(err).Errorf("error watching PCI device paths")
+		case event, open := <-watcher.Events:
+			if !open || event.Name == dpi.socketPath && (event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename)) {
+				return nil
+			}
+			if event.Name != vfioDir && filepath.Dir(event.Name) != vfioDir {
+				continue
+			}
+		case <-ticker.C:
+			// Cover missed notifications and binding changes outside /dev.
+		}
+		if !refresh() {
+			return nil
 		}
 	}
 }
