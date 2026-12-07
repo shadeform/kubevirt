@@ -299,38 +299,42 @@ func TestPCIDeviceHealthRecoversRecreatedVFIOGroup(t *testing.T) {
 	vfio := filepath.Join(root, vfioDevicePath)
 	node := filepath.Join(vfio, group)
 	groupLink := filepath.Join(sysfs, "iommu_group")
+	driverLink := filepath.Join(sysfs, "driver")
 
 	check(os.MkdirAll(sysfs, 0755))
 	check(os.MkdirAll(vfio, 0755))
 	check(os.WriteFile(plugin.socketPath, nil, 0600))
 	check(os.WriteFile(filepath.Join(sysfs, "uevent"), []byte("PCI_ID=DEAD:BEEF\n"), 0600))
 	check(os.Symlink(group, groupLink))
-	check(os.Symlink(fakeDriver, filepath.Join(sysfs, "driver")))
+	check(os.Symlink(fakeDriver, driverLink))
 	exposeGroup := func() {
 		t.Helper()
 		check(os.Symlink("/dev/null", node))
 	}
-	exposeGroup()
-
+	stream := &pciHealthStream{updates: make(chan deviceHealth, 8)}
 	stop := make(chan struct{})
 	plugin.stop = stop
-	result := make(chan error, 1)
-	go func() { result <- plugin.healthCheck() }()
+	results := make(chan error, 2)
+	rescan := make(chan time.Time, 1)
+	go func() { results <- plugin.ListAndWatch(&pluginapi.Empty{}, stream) }()
+	go func() { results <- plugin.healthCheck(rescan) }()
 	t.Cleanup(func() {
 		close(stop)
-		select {
-		case err := <-result:
-			if err != nil {
-				t.Error(err)
+		for range 2 {
+			select {
+			case err := <-results:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("PCI health watcher or ListAndWatch did not stop")
 			}
-		case <-time.After(3 * time.Second):
-			t.Error("PCI health watcher did not stop")
 		}
 	})
 	expectHealth := func(health string) {
 		t.Helper()
 		select {
-		case update := <-plugin.health:
+		case update := <-stream.updates:
 			if update.DevId != group || update.Health != health {
 				t.Fatalf("expected VFIO group %s to be %s, got %+v", group, health, update)
 			}
@@ -339,10 +343,37 @@ func TestPCIDeviceHealthRecoversRecreatedVFIOGroup(t *testing.T) {
 		}
 	}
 
+	expectUnavailable := func() {
+		t.Helper()
+		if health := plugin.pciDeviceHealth(device); health != pluginapi.Unhealthy {
+			t.Fatalf("expected VFIO group %s to be unavailable, got %s", group, health)
+		}
+	}
+
+	expectHealth(pluginapi.Unhealthy)
+	exposeGroup()
 	expectHealth(pluginapi.Healthy)
 	check(os.Remove(node))
 	expectHealth(pluginapi.Unhealthy)
 	exposeGroup()
+	expectHealth(pluginapi.Healthy)
+
+	// Another VFIO function can recreate the group before the original driver binds.
+	check(os.Remove(node))
+	expectHealth(pluginapi.Unhealthy)
+	check(os.Remove(driverLink))
+	exposeGroup()
+	expectUnavailable()
+	check(os.Symlink(fakeDriver, driverLink))
+	rescan <- time.Now()
+	expectHealth(pluginapi.Healthy)
+
+	// Detect an unbind even when another function keeps the VFIO file present.
+	check(os.Remove(driverLink))
+	rescan <- time.Now()
+	expectHealth(pluginapi.Unhealthy)
+	check(os.Symlink(fakeDriver, driverLink))
+	rescan <- time.Now()
 	expectHealth(pluginapi.Healthy)
 
 	// Reusing the old group number must not make the original device healthy.
@@ -351,5 +382,17 @@ func TestPCIDeviceHealthRecoversRecreatedVFIOGroup(t *testing.T) {
 	check(os.Remove(groupLink))
 	check(os.Symlink("105", groupLink))
 	exposeGroup()
-	expectHealth(pluginapi.Unhealthy)
+	expectUnavailable()
+}
+
+type pciHealthStream struct {
+	pluginapi.DevicePlugin_ListAndWatchServer
+	updates chan deviceHealth
+}
+
+func (stream *pciHealthStream) Send(response *pluginapi.ListAndWatchResponse) error {
+	for _, device := range response.Devices {
+		stream.updates <- deviceHealth{DevId: device.ID, Health: device.Health}
+	}
+	return nil
 }

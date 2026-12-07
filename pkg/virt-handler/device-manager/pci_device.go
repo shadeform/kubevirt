@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"google.golang.org/grpc"
@@ -39,8 +40,9 @@ import (
 )
 
 const (
-	vfioDevicePath = "/dev/vfio/"
-	vfioMount      = "/dev/vfio/vfio"
+	vfioDevicePath          = "/dev/vfio/"
+	vfioMount               = "/dev/vfio/vfio"
+	pciHealthRescanInterval = 5 * time.Second
 )
 
 var (
@@ -60,13 +62,22 @@ type PCIDevicePlugin struct {
 	*DevicePluginBase
 	iommuToPCIMap map[string]string
 	pciDevices    []*PCIDevice
+	seedHealth    sync.Once
+	healthReady   chan struct{}
+	groupHealth   map[string]*pciGroupHealth
 }
 
-func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) (err error) {
+func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) error {
+	// Keep health snapshots and channels separate across registrations.
+	run := NewPCIDevicePlugin(dpi.pciDevices, dpi.resourceName)
+	run.deviceRoot, run.devicePath, run.socketPath = dpi.deviceRoot, dpi.devicePath, dpi.socketPath
+	defer dpi.setInitialized(false)
+	return run.start(stop, func() { dpi.setInitialized(true) })
+}
+
+func (dpi *PCIDevicePlugin) start(stop <-chan struct{}, ready func()) (err error) {
 	logger := log.DefaultLogger()
 	dpi.stop = stop
-	dpi.done = make(chan struct{})
-	dpi.deregistered = make(chan struct{})
 
 	err = dpi.cleanup()
 	if err != nil {
@@ -100,10 +111,12 @@ func (dpi *PCIDevicePlugin) Start(stop <-chan struct{}) (err error) {
 	}
 
 	go func() {
-		errChan <- dpi.healthCheck()
+		rescan := time.NewTicker(pciHealthRescanInterval)
+		defer rescan.Stop()
+		errChan <- dpi.healthCheck(rescan.C)
 	}()
 
-	dpi.setInitialized(true)
+	ready()
 	logger.Infof("%s device plugin started", dpi.resourceName)
 	err = <-errChan
 
@@ -131,6 +144,7 @@ func NewPCIDevicePlugin(pciDevices []*PCIDevice, resourceName string) *PCIDevice
 		},
 		iommuToPCIMap: iommuToPCIMap,
 		pciDevices:    pciDevices,
+		healthReady:   make(chan struct{}),
 	}
 	return dpi
 }
@@ -183,7 +197,35 @@ func (dpi *PCIDevicePlugin) Allocate(_ context.Context, r *pluginapi.AllocateReq
 	return resp, nil
 }
 
-func (dpi *PCIDevicePlugin) healthCheck() error {
+type pciGroupHealth struct {
+	device *PCIDevice
+	health string
+}
+
+func (dpi *PCIDevicePlugin) initialPCIHealth() map[string]*pciGroupHealth {
+	groups := make(map[string]*pciGroupHealth, len(dpi.pciDevices))
+	for _, device := range dpi.pciDevices {
+		// Match the last function selected for each group by constructDPIdevices.
+		groups[device.iommuGroup] = &pciGroupHealth{device: device}
+	}
+	for _, group := range groups {
+		group.health = dpi.pciDeviceHealth(group.device)
+	}
+	for _, dev := range dpi.devs {
+		dev.Health = groups[dev.ID].health
+	}
+	return groups
+}
+
+func (dpi *PCIDevicePlugin) ListAndWatch(request *pluginapi.Empty, stream pluginapi.DevicePlugin_ListAndWatchServer) error {
+	dpi.seedHealth.Do(func() {
+		dpi.groupHealth = dpi.initialPCIHealth()
+		close(dpi.healthReady)
+	})
+	return dpi.DevicePluginBase.ListAndWatch(request, stream)
+}
+
+func (dpi *PCIDevicePlugin) healthCheck(rescan <-chan time.Time) error {
 	logger := log.DefaultLogger()
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -203,41 +245,56 @@ func (dpi *PCIDevicePlugin) healthCheck() error {
 		return fmt.Errorf("failed to stat device-plugin socket: %w", err)
 	}
 
-	stop, done := dpi.stop, dpi.done
-	updateHealth := func(path string, device *PCIDevice) {
-		health := pluginapi.Unhealthy
-		if dpi.isOriginalVFIODevice(path, device) {
-			health = pluginapi.Healthy
+	updateHealth := func(group *pciGroupHealth) {
+		health := dpi.pciDeviceHealth(group.device)
+		if health == group.health {
+			return
 		}
+		group.health = health
 		select {
-		case dpi.health <- deviceHealth{DevId: device.iommuGroup, Health: health}:
-			logger.Infof("VFIO group %s for %s is %s", device.iommuGroup, dpi.resourceName, health)
-		case <-stop:
-		case <-done:
+		case dpi.health <- deviceHealth{DevId: group.device.iommuGroup, Health: health}:
+			logger.Infof("VFIO group %s for %s is %s", group.device.iommuGroup, dpi.resourceName, health)
+		case <-dpi.stop:
+		case <-dpi.done:
 		}
 	}
-
-	monitoredDevices := make(map[string]*PCIDevice, len(dpi.pciDevices))
-	for _, device := range dpi.pciDevices {
-		path := filepath.Join(devicePath, device.iommuGroup)
-		monitoredDevices[path] = device
-		updateHealth(path, device)
-	}
-
+	var groups map[string]*pciGroupHealth
+	ready := dpi.healthReady
 	for {
 		select {
-		case <-stop:
+		case <-dpi.stop:
 			return nil
-		case <-done:
+		case <-dpi.done:
 			return nil
-		case err := <-watcher.Errors:
-			logger.Reason(err).Errorf("error watching devices and device plugin directory")
-		case event := <-watcher.Events:
+		case <-ready:
+			ready = nil
+			groups = dpi.groupHealth
+			// Cover changes between adding the watch and opening the stream.
+			for _, group := range groups {
+				updateHealth(group)
+			}
+		case <-rescan:
+			// Binding can change without a file event when another function
+			// keeps the group open.
+			for _, group := range groups {
+				updateHealth(group)
+			}
+		case err, open := <-watcher.Errors:
+			if !open {
+				return nil
+			}
+			logger.Reason(err).Errorf("Error watching PCI devices and device plugin directory")
+		case event, open := <-watcher.Events:
+			if !open {
+				return nil
+			}
 			if event.Has(fsnotify.Remove|fsnotify.Rename) && (event.Name == dpi.socketPath || event.Name == devicePath) {
 				return nil
 			}
-			if device, exists := monitoredDevices[event.Name]; exists && event.Has(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) {
-				updateHealth(event.Name, device)
+			if filepath.Dir(event.Name) == devicePath && event.Has(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) {
+				if group := groups[filepath.Base(event.Name)]; group != nil {
+					updateHealth(group)
+				}
 			}
 		}
 	}
@@ -245,23 +302,29 @@ func (dpi *PCIDevicePlugin) healthCheck() error {
 
 // A VFIO group number can be reused. Confirm the file still belongs to the
 // discovered PCI function before restoring the existing kubelet device ID.
-func (dpi *PCIDevicePlugin) isOriginalVFIODevice(path string, device *PCIDevice) bool {
-	info, err := os.Stat(path)
+func (dpi *PCIDevicePlugin) pciDeviceHealth(device *PCIDevice) string {
+	info, err := os.Stat(filepath.Join(dpi.deviceRoot, dpi.devicePath, device.iommuGroup))
 	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
-		return false
+		return pluginapi.Unhealthy
 	}
 	sysfs := filepath.Join(dpi.deviceRoot, pciBasePath)
 	probe := &DeviceUtilsHandler{}
-	group, err := probe.GetDeviceIOMMUGroup(sysfs, device.pciAddress)
-	if err != nil || group != device.iommuGroup {
-		return false
-	}
 	id, err := probe.GetDevicePCIID(sysfs, device.pciAddress)
 	if err != nil || id != device.pciID {
-		return false
+		return pluginapi.Unhealthy
 	}
-	driver, err := probe.GetDeviceDriver(sysfs, device.pciAddress)
-	return err == nil && driver == device.driver
+	driver, err := os.Readlink(filepath.Join(sysfs, device.pciAddress, "driver"))
+	if err != nil || filepath.Base(driver) != device.driver {
+		return pluginapi.Unhealthy
+	}
+	if device.driver == "nvidia" && (probe.IsPhysicalFunction(sysfs, device.pciAddress) || !probe.HasVGPUProfile(sysfs, device.pciAddress)) {
+		return pluginapi.Unhealthy
+	}
+	group, err := probe.GetDeviceIOMMUGroup(sysfs, device.pciAddress)
+	if err != nil || group != device.iommuGroup {
+		return pluginapi.Unhealthy
+	}
+	return pluginapi.Healthy
 }
 
 func discoverPermittedHostPCIDevices(supportedPCIDeviceMap map[string]string) map[string][]*PCIDevice {
